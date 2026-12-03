@@ -1,11 +1,16 @@
 //! "Listening to …" on your Discord profile, through the desktop app's local IPC socket.
 //! Off unless turned on; nothing is sent anywhere but the Discord app on this computer.
 
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use discord_rich_presence::DiscordIpc;
 use discord_rich_presence::activity::{Activity, ActivityType, Assets, Button, StatusDisplayType, Timestamps};
-use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
+use discord_rich_presence::error::Error;
 
 /// The Discord application "Musify" (discord.com/developers). Its name is what profiles show
 /// when the song title doesn't fit; the id isn't a secret.
@@ -49,45 +54,119 @@ impl Discord {
     }
 }
 
-fn run(rx: mpsc::Receiver<Option<Presence>>) {
-    let mut client: Option<DiscordIpcClient> = None;
-    let mut want: Option<Presence> = None;
-    let mut shown = false;
-    loop {
-        // Wake for new songs, or every 15 s to retry if Discord wasn't running.
-        match rx.recv_timeout(Duration::from_secs(15)) {
-            Ok(p) => want = p,
-            Err(RecvTimeoutError::Timeout) if shown || want.is_none() => continue,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+/// One running Discord client (Discord, Canary, Vesktop…), reached through its own socket.
+/// The crate only ever connects to the first socket it finds, so Musify talks to each itself.
+struct Pipe {
+    path: PathBuf,
+    socket: Option<UnixStream>,
+}
+
+impl DiscordIpc for Pipe {
+    fn get_client_id(&self) -> &str {
+        APP_ID
+    }
+
+    fn connect_ipc(&mut self) -> Result<(), Error> {
+        let socket = UnixStream::connect(&self.path).map_err(|_| Error::IPCConnectionFailed)?;
+        // A frozen client must not hang the thread that serves the others.
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+        self.socket = Some(socket);
+        Ok(())
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.socket.as_mut().ok_or(Error::NotConnected)?.write_all(data).map_err(Error::WriteError)
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> Result<(), Error> {
+        self.socket.as_mut().ok_or(Error::NotConnected)?.read_exact(buffer).map_err(Error::ReadError)
+    }
+
+    fn close(&mut self) -> Result<(), Error> {
+        let _ = self.send(serde_json::json!({}), 2);
+        if let Some(s) = self.socket.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
+        Ok(())
+    }
+}
+
+/// Every Discord socket on this computer, the same places the crate looks, without duplicates.
+fn sockets() -> Vec<PathBuf> {
+    const SUBPATHS: [&str; 7] = [
+        "",
+        "app/com.discordapp.Discord/",
+        "app/dev.vencord.Vesktop/",
+        ".flatpak/com.discordapp.Discord/xdg-run/",
+        ".flatpak/dev.vencord.Vesktop/xdg-run/",
+        "snap.discord-canary/",
+        "snap.discord/",
+    ];
+    let mut found: Vec<PathBuf> = Vec::new();
+    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        let Some(base) = std::env::var_os(key).map(PathBuf::from) else { continue };
+        for sub in SUBPATHS {
+            for i in 0..10 {
+                // Canonical paths: a client can show up under two names (a symlink, or TMPDIR = XDG_RUNTIME_DIR).
+                if let Ok(p) = base.join(sub).join(format!("discord-ipc-{i}")).canonicalize()
+                    && !found.contains(&p)
+                {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn run(rx: mpsc::Receiver<Option<Presence>>) {
+    let mut pipes: HashMap<PathBuf, Pipe> = HashMap::new();
+    let mut want: Option<Presence> = None;
+    loop {
+        // Wake for new songs, or every 15 s to pick up Discord clients started since.
+        let changed = match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(p) => {
+                want = p;
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         // Only the newest request matters.
         while let Ok(p) = rx.try_recv() {
             want = p;
         }
-        if client.is_none() {
-            let mut c = DiscordIpcClient::new(APP_ID);
-            if c.connect().is_err() {
-                shown = false;
+        for path in sockets() {
+            if pipes.contains_key(&path) {
                 continue;
             }
-            client = Some(c);
+            let mut pipe = Pipe { path: path.clone(), socket: None };
+            if pipe.connect().is_ok() {
+                // New client: it hasn't seen the current song yet.
+                if let Some(p) = &want {
+                    let _ = pipe.set_activity(activity(p));
+                }
+                pipes.insert(path, pipe);
+            }
         }
-        let c = client.as_mut().unwrap();
-        let ok = match &want {
-            Some(p) => c.set_activity(activity(p)).is_ok(),
-            None => c.clear_activity().is_ok(),
-        };
-        shown = ok;
-        if !ok {
-            // Discord quit or restarted; reconnect next time.
-            let _ = c.close();
-            client = None;
+        if changed {
+            // Drop clients that quit; they're found again if they come back.
+            pipes.retain(|_, pipe| {
+                let ok = match &want {
+                    Some(p) => pipe.set_activity(activity(p)).is_ok(),
+                    None => pipe.clear_activity().is_ok(),
+                };
+                if !ok {
+                    let _ = pipe.close();
+                }
+                ok
+            });
         }
     }
-    if let Some(mut c) = client {
-        let _ = c.clear_activity();
-        let _ = c.close();
+    for pipe in pipes.values_mut() {
+        let _ = pipe.clear_activity();
+        let _ = pipe.close();
     }
 }
 
@@ -121,15 +200,20 @@ fn activity(p: &Presence) -> Activity<'_> {
 
 #[cfg(test)]
 mod tests {
-    /// `cargo test discord -- --ignored` checks the handshake with a running Discord (shows nothing).
+    /// `cargo test connects -- --ignored --nocapture` checks the handshake with every running Discord (shows nothing).
     #[test]
     #[ignore]
     fn connects_to_discord() {
-        use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
-        let mut c = DiscordIpcClient::new(super::APP_ID);
-        c.connect().expect("Discord running and app id accepted");
-        c.clear_activity().expect("clear");
-        c.close().ok();
+        use discord_rich_presence::DiscordIpc;
+        let found = super::sockets();
+        assert!(!found.is_empty(), "no Discord running");
+        for path in found {
+            let mut pipe = super::Pipe { path: path.clone(), socket: None };
+            pipe.connect().unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+            pipe.clear_activity().expect("clear");
+            pipe.close().ok();
+            println!("ok: {}", path.display());
+        }
     }
 
     /// Shows a made-up song 1:15 into 3:00 for `MUSIFY_DISCORD_HOLD` seconds, to check the progress bar.

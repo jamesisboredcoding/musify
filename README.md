@@ -34,7 +34,8 @@ in to YouTube and copies its youtube.com cookies to `~/.local/share/musify/youtu
 close it.
 
 Musify then loads your playlists, Liked Music and the mixes from your home page. Liking a
-song in Musify likes it on your YouTube account. Songs are downloaded with **yt-dlp** into
+song in Musify likes it on your YouTube account. Songs you play are added to your YouTube
+history, so your mixes and recommendations follow what you listen to. Songs are downloaded with **yt-dlp** into
 `~/.cache/musify/audio` when you play them.
 
 yt-dlp needs a JavaScript runtime and YouTube's challenge solver:

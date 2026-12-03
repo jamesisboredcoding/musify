@@ -105,6 +105,43 @@ impl Client {
         self.post(endpoint, json!({ "target": { "videoId": video_id } })).await.map(|_| ())
     }
 
+    /// Records a play in your YouTube history (what the website does when a song starts),
+    /// so mixes and recommendations learn from Musify too.
+    pub async fn add_history(&self, video_id: &str) -> Result<(), String> {
+        let days = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+        let player = self
+            .post(
+                "player",
+                json!({ "videoId": video_id, "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": days - 1 } } }),
+            )
+            .await?;
+        let url = player["playbackTracking"]["videostatsPlaybackUrl"]["baseUrl"].as_str().ok_or("YouTube gave no history link for this song.")?;
+        // A client playback nonce: any 16 characters from this alphabet.
+        const CPN: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1;
+        let cpn: String = (0..16)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                CPN[(seed % 64) as usize] as char
+            })
+            .collect();
+        let status = self
+            .http
+            .get(url)
+            .query(&[("ver", "2"), ("c", "WEB_REMIX"), ("cpn", cpn.as_str())])
+            .header("cookie", self.jar.header())
+            .header("authorization", self.authorization())
+            .header("x-goog-authuser", "0")
+            .header("origin", ORIGIN)
+            .send()
+            .await
+            .map_err(|e| format!("Couldn't reach YouTube ({e})"))?
+            .status();
+        if status.is_success() { Ok(()) } else { Err(format!("YouTube answered {status}")) }
+    }
+
     /// YouTube Music's lyrics for a song (plain text), via the "Lyrics" tab of its watch page.
     pub async fn lyrics(&self, video_id: &str) -> Result<Option<String>, String> {
         let next = self

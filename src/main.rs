@@ -30,6 +30,14 @@ pub fn main() -> iced::Result {
         return Ok(());
     }
     #[cfg(debug_assertions)]
+    if std::env::args().nth(1).as_deref() == Some("--yt-history") {
+        let id = std::env::args().nth(2).expect("video id");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let jar = youtube::Jar::load().expect("not connected");
+        println!("history: {:?}", rt.block_on(youtube::Client::new(jar).add_history(&id)));
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
     if std::env::args().nth(1).as_deref() == Some("--yt-search") {
         yt_search(&std::env::args().skip(2).collect::<Vec<_>>().join(" "));
         return Ok(());
@@ -190,6 +198,10 @@ pub struct Musify {
     /// The last download failed because yt-dlp is too old; the player offers to update it.
     pub ytdlp_stale: bool,
     pub ytdlp_updating: bool,
+    /// Songs that failed to play in a row; stops skipping once the whole queue failed.
+    failures: usize,
+    /// Startup login attempts left before showing the error and its "Try again" button.
+    yt_retries: u8,
     /// Running while the Discord status is on.
     pub discord: Option<discord::Discord>,
     discord_sent: Option<discord::Presence>,
@@ -274,6 +286,8 @@ impl Musify {
             updating: Updating::Idle,
             ytdlp_stale: false,
             ytdlp_updating: false,
+            failures: 0,
+            yt_retries: 1,
             discord: (load_discord() && discord::Discord::configured()).then(discord::Discord::start),
             discord_sent: None,
             root,
@@ -489,10 +503,14 @@ impl Musify {
             Message::Close => return iced::exit(),
             Message::Loaded(lib) => {
                 self.library = Some(lib);
-                // A saved YouTube login reconnects quietly once local music is in.
-                let yt = match youtube::Jar::load() {
-                    Some(jar) => self.update(Message::YtImported(Ok(jar))),
-                    None => Task::none(),
+                // Reconnect if you were connected: Firefox's cookies first, since Google rotates
+                // them and the saved copy goes stale; the saved copy if Firefox has none.
+                let yt = if youtube::Jar::load().is_some() {
+                    self.yt = YtStatus::Connecting;
+                    self.signin_tried = true; // never pop up a sign-in window at startup
+                    fresh_login()
+                } else {
+                    Task::none()
                 };
                 #[cfg(debug_assertions)]
                 return Task::batch([yt, self.apply_preview()]);
@@ -697,6 +715,7 @@ impl Musify {
             }
             Message::YtConnect => {
                 self.yt = YtStatus::Connecting;
+                self.yt_retries = 1;
                 self.signin_tried = false;
                 return import_login();
             }
@@ -732,6 +751,12 @@ impl Musify {
             Message::YtSignInClosed => {
                 self.yt = YtStatus::Connecting;
                 return import_login();
+            }
+            // Often the network isn't up yet right after login: wait and try once more.
+            Message::YtOverview(Err(_)) if self.yt_retries > 0 => {
+                self.yt_retries -= 1;
+                self.signin_tried = true;
+                return Task::perform(tokio::time::sleep(Duration::from_secs(4)), |_| ()).then(|_| fresh_login());
             }
             Message::YtOverview(Err(e)) => self.yt = YtStatus::Failed(e),
             Message::YtOverview(Ok(overview)) => {
@@ -811,14 +836,13 @@ impl Musify {
                 }
                 self.waiting = None;
                 match result {
-                    Ok(path) => {
-                        self.play_file(&path, t);
-                        return self.prefetch();
-                    }
-                    Err(e) => {
-                        self.ytdlp_stale = e == youtube::stream::OUTDATED;
+                    Ok(path) => return Task::batch([self.play_file(&path, t), self.prefetch()]),
+                    // An old yt-dlp fails every song alike: stay and offer the update instead of skipping.
+                    Err(e) if e == youtube::stream::OUTDATED => {
+                        self.ytdlp_stale = true;
                         self.notice = Some(format!("Couldn't play {}: {e}", lib.tracks[t].title));
                     }
+                    Err(e) => return self.skip(format!("Skipped {}: {e}", lib.tracks[t].title)),
                 }
             }
         }
@@ -1025,14 +1049,14 @@ impl Musify {
         let playback = match &track.origin {
             Origin::File(path) => {
                 self.waiting = None;
-                self.play_file(&path.clone(), t);
-                self.prefetch()
+                let play = self.play_file(&path.clone(), t);
+                Task::batch([play, self.prefetch()])
             }
             Origin::YouTube(id) => {
                 if let Some(path) = youtube::stream::cached(id) {
                     self.waiting = None;
-                    self.play_file(&path, t);
-                    self.prefetch()
+                    let play = self.play_file(&path, t);
+                    Task::batch([play, self.prefetch()])
                 } else {
                     // Not downloaded yet: stop the old song and wait for yt-dlp.
                     self.audio.stop();
@@ -1074,24 +1098,48 @@ impl Musify {
         Task::perform(lyrics::fetch(http, yt, query), move |l| Message::LyricsFound(t, l))
     }
 
-    fn play_file(&mut self, path: &std::path::Path, t: usize) {
-        let Some(lib) = &self.library else { return };
+    /// Plays a downloaded or local file; on success also records it in your YouTube history.
+    fn play_file(&mut self, path: &std::path::Path, t: usize) -> Task<Message> {
+        let Some(lib) = &self.library else { return Task::none() };
         let track = &lib.tracks[t];
         match self.audio.load(path, track.duration) {
             Ok(length) => {
                 self.playing = true;
+                self.failures = 0;
+                let history = match (&track.origin, &self.yt_client) {
+                    (Origin::YouTube(id), Some(client)) => {
+                        let (id, client) = (id.clone(), client.clone());
+                        Task::future(async move { client.add_history(&id).await }).discard()
+                    }
+                    _ => Task::none(),
+                };
                 // Songs from home-page tiles come without a length; the file knows it.
                 if let Some(length) = length.filter(|_| track.duration.is_zero())
                     && let Some(lib) = self.library.as_mut()
                 {
                     Arc::make_mut(lib).tracks[t].duration = length;
                 }
+                history
             }
             Err(e) => {
-                self.playing = false;
-                self.notice = Some(format!("Couldn't play {}: {e}", track.title));
+                let why = format!("Skipped {}: {e}", track.title);
+                self.skip(why)
             }
         }
+    }
+
+    /// The current song can't play: say why and go on to the next, unless every song in the queue failed in a row.
+    fn skip(&mut self, why: String) -> Task<Message> {
+        self.failures += 1;
+        let next = if self.failures < self.queue.len() {
+            self.advance(false)
+        } else {
+            self.playing = false;
+            Task::none()
+        };
+        // After advance: starting the next song clears the old notice.
+        self.notice = Some(why);
+        next
     }
 
     fn download(&mut self, id: String) -> Task<Message> {
@@ -1289,6 +1337,18 @@ impl Musify {
 
 /// How many loudness samples the Now playing trail shows.
 pub const LEVEL_HISTORY: usize = 56;
+
+/// Firefox's current login, falling back to the saved one.
+fn fresh_login() -> Task<Message> {
+    Task::perform(
+        async {
+            tokio::task::spawn_blocking(|| youtube::cookies::import_firefox().or_else(|e| youtube::Jar::load().ok_or(e)))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        },
+        Message::YtImported,
+    )
+}
 
 fn import_login() -> Task<Message> {
     Task::perform(
